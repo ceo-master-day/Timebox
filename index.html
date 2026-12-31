@@ -359,6 +359,7 @@ CREATE POLICY "open" ON timebox FOR ALL USING (true) WITH CHECK (true);</div>
     <div class="sync-dot local" id="sync-dot"></div>
     <span class="sync-lbl" id="sync-lbl">로컬</span>
     <span class="user-badge" id="user-badge"></span>
+    <button class="tab" onclick="openHist()" title="이 날짜의 이전 기록 보기 / 되돌리기">↺ 이전 기록</button>
     <button class="tab" id="txt-btn" onclick="toggleTextPanel()" title="메모장처럼 텍스트로 시간표 쓰기">✎ 텍스트</button>
     <div class="tabs">
       <button class="tab on" data-v="today" onclick="setView('today')">오늘</button>
@@ -630,10 +631,56 @@ function setSyncStatus(s){
   if(SYNC.lastOk) lbl.title='마지막 동기화: '+new Date(SYNC.lastOk).toLocaleTimeString('ko-KR');
 }
 
+/* 이전 기록 보관: 날짜별 할 일이 바뀌기 직전 내용을 이 기기에 남김 (최근 8일, 날짜당 20개) */
+const HIST_MAX=20, HIST_DAYS=8;
+function histKey(k){return 'timebox_hist_'+USER_ID+'_'+k;}
+function histGet(k){try{return JSON.parse(localStorage.getItem(histKey(k))||'[]');}catch{return [];}}
+function histSave(k,next){
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(k)) return;
+  const prev=lsGet(k); if(!prev||prev===next) return;
+  try{
+    const a=JSON.parse(prev); if(!Array.isArray(a)||!a.length) return;
+    const ids=new Set((JSON.parse(next)||[]).map(x=>x.id)), lost=a.some(x=>!ids.has(x.id));
+    const h=histGet(k), last=h[h.length-1];
+    if(last&&last.v===prev) return;
+    if(!lost&&last&&Date.now()-last.at<10*60*1000) return; // 사라진 항목이 없으면 10분에 한 번만
+    h.push({at:Date.now(),v:prev});
+    localStorage.setItem(histKey(k),JSON.stringify(h.slice(-HIST_MAX)));
+  }catch{}
+}
+function histPrune(){
+  const d=new Date(); d.setDate(d.getDate()-HIST_DAYS);
+  const p=histKey(''), min=fmt(d);
+  try{Object.keys(localStorage).filter(x=>x.startsWith(p)&&x.slice(p.length)<min).forEach(x=>localStorage.removeItem(x));}catch{}
+}
+function openHist(){
+  const k=DK, h=histGet(k).slice().reverse();
+  let w=document.getElementById('hist-wrap'); if(w) w.remove();
+  w=document.createElement('div'); w.id='hist-wrap';
+  w.style.cssText='position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:20px';
+  w.onclick=e=>{if(e.target===w) w.remove();};
+  const rows=h.map((x,i)=>{
+    const a=JSON.parse(x.v), t=new Date(x.at).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
+    return `<div style="border-top:1px solid #ddd;padding:10px 0;display:flex;gap:12px;align-items:flex-start">
+      <div style="flex:1;min-width:0"><b>${t} 이전</b> · ${a.length}개 (완료 ${a.filter(y=>y.completed).length}개)
+      <div style="font-size:12px;color:#666;margin-top:4px;max-height:72px;overflow:auto">${a.map(y=>(y.completed?'✓ ':'')+(y.slot?y.slot+' ':'')+esc(y.text)).join('<br>')}</div></div>
+      <button data-i="${i}" style="padding:6px 10px;cursor:pointer;white-space:nowrap">되돌리기</button></div>`;
+  }).join('')||'<p style="color:#666">아직 보관된 이전 기록이 없습니다.</p>';
+  w.innerHTML=`<div style="background:#fff;color:#222;border-radius:10px;padding:20px;width:560px;max-width:100%;max-height:80vh;overflow:auto;font-size:14px;line-height:1.5">
+    <div style="display:flex;justify-content:space-between;margin-bottom:10px"><b>${k} 이전 기록</b><button id="hist-x" style="cursor:pointer">닫기</button></div>${rows}</div>`;
+  document.body.appendChild(w);
+  w.querySelector('#hist-x').onclick=()=>w.remove();
+  w.querySelectorAll('[data-i]').forEach(b=>b.onclick=()=>{
+    if(DK!==k){w.remove();return;}
+    state.tasks=JSON.parse(h[+b.dataset.i].v); saveToday(); render(); regenText(true); w.remove();
+  });
+}
+
 /* 로컬 저장 + 업로드 예약 */
 function storeSet(key,value){
   const str=JSON.stringify(value);
   if(!SYNC.dirty[key]) baseSet(key,(()=>{try{const p=lsGet(key);return p==null?null:JSON.parse(p);}catch{return null;}})());
+  histSave(key,str);
   lsSet(key,str); bkSet(key,str);
   SYNC.dirty[key]=++SYNC.seq; syncSave();
   scheduleFlush(600);
@@ -710,6 +757,7 @@ function userBusy(){
 }
 /* 로컬 저장소에 반영. 화면 상태(state)에 영향 있으면 true */
 function applyLocal(key,str){
+  histSave(key,str);
   lsSet(key,str); bkSet(key,str);
   if(key===DK){try{state.tasks=migrateDurations(JSON.parse(str));}catch{} return true;}
   if(key===YK||key==='carried:'+YK||key==='top3:'+DK||key==='goals:'+MK||key==='thoughts:'+DK||key.startsWith('plan')||key==='books'||/^\d{4}-\d{2}-\d{2}$/.test(key)) return true;
@@ -799,13 +847,23 @@ async function startSync(){
   await flushDirty();
 }
 
+/* 자정을 넘긴 탭은 '오늘'이 옛날 날짜로 굳어 있으므로 새로 불러옴 */
+function checkNewDay(){
+  if(fmt(new Date())===TK||!USER_ID||document.visibilityState!=='visible') return false;
+  if(document.activeElement===document.getElementById('txt-ta')){clearTimeout(TXT.timer);applyText();}
+  else if(userBusy()) return false;
+  if(thTimer){clearTimeout(thTimer);thTimer=null;storeSet('thoughts:'+DK,document.getElementById('th-ta').value);}
+  location.reload(); return true;
+}
+
 /* 주기 동기화: 30초마다 가져오기 / 창 복귀·온라인 복귀 시 즉시 */
-setInterval(()=>{if(document.visibilityState==='visible'){pullChanges().then(()=>{if(dirtyCount())flushDirty();});}},30000);
+setInterval(()=>{if(checkNewDay()) return;if(document.visibilityState==='visible'){pullChanges().then(()=>{if(dirtyCount())flushDirty();});}},30000);
 document.addEventListener('visibilitychange',()=>{
+  if(checkNewDay()) return;
   if(document.visibilityState==='visible') pullChanges().then(()=>flushDirty());
   else if(dirtyCount()) flushDirty(); // 창 닫기/전환 전에 올리기
 });
-window.addEventListener('focus',()=>pullChanges());
+window.addEventListener('focus',()=>{if(!checkNewDay()) pullChanges();});
 window.addEventListener('online',()=>{flushDirty();pullChanges();});
 // 45분마다 토큰 갱신
 setInterval(()=>{if(SB.ready&&SB.token&&USER_ID)refreshSession();},45*60*1000);
@@ -890,6 +948,7 @@ async function launchApp(){
   migrateOldData();
   buildTimeGrid();
   syncLoad();
+  histPrune();
 
   // 1. 이 기기 데이터 즉시 표시
   loadLocalData();
@@ -1708,7 +1767,9 @@ function renderBooks(){
 }
 
 /* ══════════ 텍스트 모드: 메모장처럼 쓰면 시간표와 연동 ══════════ */
-const TXT={open:false,lineIds:[],applying:false,timer:null,drafts:[]};
+/* snap/day: 텍스트창 글자가 만들어질 때의 할 일과 날짜. 그 사이 다른 기기에서 온 변경을 지우지 않기 위한 기준 */
+const TXT={open:false,lineIds:[],applying:false,timer:null,drafts:[],snap:[],day:null};
+function txtClone(x){return JSON.parse(JSON.stringify(x));}
 const TXT_MIN=5*60, TXT_MAX=24*60;
 function txtFmt(m){m=Math.min(m,TXT_MAX);return String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0');}
 function txtMin(h,mm){
@@ -1763,20 +1824,24 @@ function regenText(force){
   try{TXT.drafts=JSON.parse(lsGet('tdraft:'+DK)||'[]');}catch{TXT.drafts=[];}
   const v=tasksToText();
   if(ta.value!==v) ta.value=v;
+  TXT.snap=txtClone(state.tasks); TXT.day=DK;
   renderTxtGutter();
 }
 
 /* 텍스트 → 할 일 (기존 항목은 최대한 그대로 유지) */
 function applyText(){
   const ta=document.getElementById('txt-ta'); if(!ta) return;
+  if(TXT.day!==DK){regenText(true);return;} // 다른 날짜의 글자를 이 날짜에 저장하지 않음
+  const snap=TXT.snap;
   const lines=ta.value.split('\n'), parsed=lines.map(txtParse);
-  const byId=new Map(state.tasks.map(t=>[t.id,t])), used=new Set();
-  const newIds=new Array(lines.length).fill(null), out=[], drafts=[];
+  const byId=new Map(snap.map(t=>[t.id,t])), used=new Set();
+  const newIds=new Array(lines.length).fill(null), drafts=[];
+  let out=[];
   // 1차: 내용이 똑같은 기존 할 일과 연결 (줄 추가/이동에도 안 흔들리게)
   parsed.forEach((p,i)=>{
     if(p.kind!=='slot'&&p.kind!=='todo') return;
-    const same=state.tasks.find(t=>!used.has(t.id)&&t.text===p.text&&(TXT.lineIds[i]===t.id))||
-               state.tasks.find(t=>!used.has(t.id)&&t.text===p.text);
+    const same=snap.find(t=>!used.has(t.id)&&t.text===p.text&&(TXT.lineIds[i]===t.id))||
+               snap.find(t=>!used.has(t.id)&&t.text===p.text);
     if(same){used.add(same.id);newIds[i]=same.id;}
   });
   // 2차: 같은 줄 위치에 있던 할 일 = 내용을 고친 것
@@ -1797,7 +1862,10 @@ function applyText(){
     out.push(t);
   });
   TXT.lineIds=newIds;
-  const before=JSON.stringify(state.tasks), draftsChanged=JSON.stringify(drafts)!==JSON.stringify(TXT.drafts);
+  const before=JSON.stringify(state.tasks), snapStr=JSON.stringify(snap);
+  TXT.snap=txtClone(out); // 다음 비교 기준 = 지금 텍스트창에 보이는 내용
+  if(before!==snapStr) out=merge3(snap,out,state.tasks); // 그 사이 바뀐 것과 합치기
+  const draftsChanged=JSON.stringify(drafts)!==JSON.stringify(TXT.drafts);
   TXT.drafts=drafts;
   if(draftsChanged) storeSet('tdraft:'+DK,drafts);
   if(JSON.stringify(out)!==before){
